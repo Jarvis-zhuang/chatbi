@@ -254,6 +254,7 @@ def default_gateway(**kwargs) -> Gateway:
     """进程内单例：第一次调用时读 .env 建槽位。
 
     CHATBI_PIN_SLOT=<name>：对照实验用，只保留指定槽位、不触发降级。
+    CHATBI_PRIMARY_SLOT=<name>：把指定槽位提到队首（仍保留其它槽位做降级）。
     GATEWAY_STATS_FILE=<path>：进程退出时把观测数据落盘，供对照表汇总。
     """
     global _default
@@ -270,6 +271,15 @@ def default_gateway(**kwargs) -> Gateway:
         else:
             # 默认降级链不含对照专用槽，避免多一个备胎改变生产行为
             slots = [s for s in slots if s.name != "alt-glm-5.3"]
+            # 2026-12-04 追加：主槽位可配。把智谱提到队首，DeepSeek 仍留在降级链里，
+            # 智谱 key 过期时自动兜底，不必再靠 pin 把降级链关掉。
+            primary = os.getenv("CHATBI_PRIMARY_SLOT", "").strip()
+            if primary:
+                idx = next((i for i, s in enumerate(slots) if s.name == primary), None)
+                if idx is None:
+                    raise GatewayError(
+                        f"CHATBI_PRIMARY_SLOT={primary!r} 不存在；可用槽位：{[s.name for s in slots]}")
+                slots = [slots[idx]] + [s for i, s in enumerate(slots) if i != idx]
         _default = Gateway(slots, **kwargs)
         stats_path = os.getenv("GATEWAY_STATS_FILE", "").strip()
         if stats_path:

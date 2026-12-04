@@ -47,7 +47,8 @@ MAX_RETRY = 2           # 考点 4：自修正硬上限，防 Agent 死循环
 ROW_LIMIT = 200         # 考点 4：结果行数封顶
 TIMEOUT_S = 5           # 考点 4：执行超时
 
-USE_LLM = bool(os.getenv("OPENAI_API_KEY"))  # 没配 key 就跑 MOCK 模式，链路照跑
+# 2026-12-04：智谱独立 key 也算真模型模式（只配 ZHIPU_API_KEY 时不能再静默跑 MOCK）
+USE_LLM = bool(os.getenv("OPENAI_API_KEY") or os.getenv("ZHIPU_API_KEY"))
 
 # ============================================================ 元数据层
 # 考点 1：为什么不把所有表结构塞进 prompt？

@@ -48,6 +48,12 @@ import text2sql as t2s
 MAX_AGENT_RETRY = 2
 SQL_TOOL = "run_readonly_sql"
 
+# D10（2026-11-30）：AGENT_MCP=1 时工具调用走 MCP 协议（stdio 子进程 mcp_server.py），
+# 默认关闭走进程内直连。MCP 只是工具层的传输替换：server 端三个工具就是 TOOLS
+# 里同一批函数（text2sql 薄包装），业务逻辑零改动；mcp 包未安装或 server 起不来
+# 时异常会按普通工具失败进入 reflect 重试路径，不会静默降级回直连。
+AGENT_MCP = os.environ.get("AGENT_MCP", "").strip().lower() in ("1", "true", "yes")
+
 
 # ============================================================ 工具层：3 个薄包装
 @tool
@@ -145,9 +151,17 @@ def tools_node(state: AgentState) -> dict:
     else:
         args = {"question": q}
 
-    out = TOOLS[name].invoke(args)
+    if AGENT_MCP:
+        # D10：工具调用经 MCP 协议（stdio 子进程）。返回类型与直连一致
+        # （server 端统一 JSON 文本出，client 端 json.loads 还原）。
+        from mcp_client import call_tool
+        out = call_tool(name, args)
+        transport = "MCP(stdio) -> "
+    else:
+        out = TOOLS[name].invoke(args)
+        transport = ""
     update = {"cursor": cursor + 1,
-              "trace": _trace(state, f"tools: 调用 {name} -> {type(out).__name__}")}
+              "trace": _trace(state, f"tools: 调用 {name} -> {transport}{type(out).__name__}")}
     if name == "get_schema":
         update["schema_text"] = out
     elif name == "retrieve_metrics":
@@ -255,5 +269,6 @@ if __name__ == "__main__":
         preview["rows"] = preview["rows"][:3]
         preview["rows_note"] = f"共 {len(out['rows'])} 行，仅预览前 3 行"
     print("mode:", out["mode"], "| dialect:", out["dialect"],
-          f"| agent_retry_limit: {MAX_AGENT_RETRY} | tools: {list(TOOLS)}")
+          f"| agent_retry_limit: {MAX_AGENT_RETRY} | mcp: {'on' if AGENT_MCP else 'off'}",
+          f"| tools: {list(TOOLS)}")
     print(json.dumps(preview, ensure_ascii=False, indent=2, default=str))

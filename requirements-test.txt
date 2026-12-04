@@ -1,0 +1,11 @@
+# CI / 本地单测最小依赖（不含 sentence-transformers，测试用 MOCK 不加载它）
+fastapi
+uvicorn
+openai
+python-dotenv
+numpy
+psycopg[binary]
+pgvector
+langgraph>=1.0,<2
+mcp>=1,<2
+httpx

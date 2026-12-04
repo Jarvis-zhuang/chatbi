@@ -707,6 +707,43 @@ flowchart LR
 
 > 环境留痕：`uv pip check` 报 `.venv` 里 `pydantic-2.13.5.dist-info` 缺 WHEEL 文件（既存问题，非本次安装引入）；`import pydantic` 与 `main:app` 均正常（9 条路由可加载），未重建 venv，避免动既有环境。
 
+## MCP 接入：工具层的协议化（D10 · 2026-11-30）
+
+**一句话**：把 D8 的三个工具按 MCP（Model Context Protocol）标准暴露为 stdio server（`mcp_server.py`）；`AGENT_MCP=1` 时 `agent_graph` 的工具调用走 MCP 协议而非进程内直连。默认关闭，默认链路与云端一行未改（与 langgraph 同级物理隔离，部署版不装 `mcp`）。
+
+两个方向都是真的，不是口号：
+
+1. **消费 MCP**（Agent 用协议调工具）：`AGENT_MCP=1` → `tools_node` → `mcp_client`（stdio 子进程）→ `mcp_server` → 三工具；
+2. **作为 MCP server 被消费**：Claude Desktop 等 MCP host 配置本 server 后，可直接调用 ChatBI 的问数原子能力（选表 / 口径检索 / 只读执行）。
+
+```mermaid
+flowchart LR
+  AG[agent_graph.tools_node<br/>AGENT_MCP=1] -- MCP stdio --> SRV[mcp_server.py<br/>FastMCP · 3 tools]
+  EXT[Claude Desktop 等<br/>外部 MCP host] -- MCP stdio --> SRV
+  SRV --> T2S[text2sql 同一批函数<br/>四层校验+只读账号原样生效]
+```
+
+| 文件 | 角色 |
+| --- | --- |
+| `mcp_server.py` | FastMCP（官方 `mcp` SDK）stdio server；工具返回统一 JSON 文本（`_wrap`），stdout 是协议通道、任何日志只走 stderr |
+| `mcp_client.py` | 同步封装（短命会话 v1）：每次调用独立子进程 + 完整握手，约 1-2s 开销换零状态管理 |
+| `test_mcp.py` | 8 断言：协议连通 / 类型契约 / **安全不旁路** / AGENT_MCP 两模式结果等价 |
+
+```powershell
+.\.venv\Scripts\python.exe test_mcp.py          # 8 个断言，MOCK 模式，零成本
+.\.venv\Scripts\python.exe agent_graph.py "各省份装机容量排名"   # AGENT_MCP=1 时 trace 带 MCP(stdio) 标记
+```
+
+**验收口径（11/30 实测）**：`test_mcp.py` 8/8 全过——三工具经 stdio 协议返回且类型与直连一致（str/list/dict）；经 MCP 传 `DROP TABLE` 照样被四层校验拒绝；`AGENT_MCP=1/0` 两模式同题 columns/rows 完全一致。`test_agent_graph.py` 10/10 回归不受影响（默认路径一行未改）。
+
+**五个能讲清的设计决策**：
+
+1. **传输替换不是业务改动**：server 端三工具就是 `TOOLS` 注册表同一批函数的薄包装；「JSON 文本出 / json.loads 入」的类型契约让 AGENT_MCP 开关对上游 update 逻辑透明。
+2. **MCP 不构成绕过安全校验的后门**：四层校验 + 行数封顶 + chatbi_ro 只读账号在 server 内原样生效，且有用例钉死。
+3. **短命会话 v1 是取舍不是欠账**：零长命进程状态管理（无泄漏、崩溃即回收）；持久会话是预留升级项。
+4. **`mcp` SDK 锁 1.x**：2.x 改了 API（FastMCP→MCPServer），生态与文档大多对齐 1.x——requirements 写 `mcp>=1,<2`。
+5. **云端不装 mcp**：与 langgraph 同级隔离，实验代码不进生产依赖。
+
 ## 目录结构
 
 | 文件                          | 作用                                                                    |
@@ -714,6 +751,9 @@ flowchart LR
 | `text2sql.py`               | **核心。全链路都在这里**，每个函数上标了对应哪道面试题（`# 考点 N：`）                              |
 | `agent_graph.py`            | D8：可选 Agent 模式，LangGraph 三节点 + 3 工具注册表（默认关，与主线物理隔离）                   |
 | `test_agent_graph.py`       | D8：最小闭环 10 个断言（MOCK 零成本，含故障注入与主线等价性）                                |
+| `mcp_server.py`             | D10：MCP server（FastMCP stdio），三工具按协议暴露（默认关，与主线物理隔离）                   |
+| `mcp_client.py`             | D10：MCP client 同步封装（短命会话），`AGENT_MCP=1` 时被 agent_graph 引用              |
+| `test_mcp.py`               | D10：MCP 冒烟 8 断言（协议/类型契约/安全不旁路/两模式等价）                                  |
 | `main.py`                   | FastAPI：SSE 接口 `/api/ask` + 同步接口 `/api/ask_sync` + 托管前端               |
 | `db.py`                     | 只读连接（SQLite `mode=ro`；D2 换 Postgres 时只动这个文件）                          |
 | `seed_data.py`              | 合成数据生成器 + 业务口径表 26 条                                                  |
@@ -825,6 +865,23 @@ flowchart LR
 - [ ] D6-7：Next.js 重写前端（**跨 10/1-10/11 旅行，建议整体挪到 10/12-13**，总纲本就排在那两天）
 - [ ] 评测集加固：held-out 从 6 题补到 10 题；每次大改后**重出一批新题**，而不是把一批越攒越大
 
+## 会话持久化（P1 · 2026-12-04）
+
+- 目的：旧版多会话只存浏览器 `localStorage`，换设备/清缓存就没了。现在服务端是唯一事实源。
+- 存储：`sessions.py` 独立管理，默认本地 SQLite `data/sessions.db`；配置 `CHATBI_SESSION_DSN` 时切 Postgres（写账号，与 `chatbi_ro` 只读账号物理隔离）。业务库/评测链路零改动。
+- 接口（都过访问码护栏）：`GET/POST /api/sessions`、`GET/DELETE /api/sessions/{id}`；`/api/ask` 带 `session_id` 后把 user/assistant 两条消息与完整事件轨迹落库，`/api/ask_sync`（评测用）不碰会话表。
+- 断流保护：用户提问在请求进来时立刻落库；助手事件在流结束**或客户端中途刷新**（生成器 finally）落库。实测中途刷新后提问仍在。
+- 前端：`chatbi-ui-next` 会话列表来自 `/api/sessions`，刷新自动恢复最近会话；新会话/删除会话走 REST。
+- 验收：`python test_sessions.py` 2/2；`test_agent_graph.py` 10/10、`test_llm_gateway.py` 23/23、`test_mcp.py` 8/8 无回归。
+
+## SSE 断线续传（P3 · 2026-12-04）
+
+- 核心思想：**执行与连接解耦**。问数在后台线程跑完（`runs.py`），事件按 `seq` 存进程内缓冲；SSE 只负责按 `after_seq` 补发。客户端断线/刷新后带同一 `run_id` 重连，从断点续上，**不重跑查询、不重复烧 LLM**。
+- 语义：客户端新提问时生成 `run_id` 并带 `resume=false`（服务端注册缓冲）；刷新后从 localStorage 取 `{run_id, after_seq}` 带 `resume=true` 重连（缓冲必须已存在，过期/未知 → 404，客户端提示重新提问）。
+- 落库时序：worker 先把 assistant 消息写进 sessions，**再**把 run 置为 done——保证客户端收到 [DONE] 后拉会话详情一定能拿到完整消息。
+- 边界：缓冲是进程内存态（TTL 600s、上限 100 条），重启即失效；已完成对话不受影响（sessions 落库）。同一 `run_id` 重复提交幂等，不重复执行。
+- 验收：`python test_runs.py` 4/4（seq 单调、断点窗口、落库契约、幂等）；既有 sessions/agent/gateway/mcp 回归全过；浏览器实测「提问 1.2s 刷新 → 续传出结果」，服务端恰好 1 条 user + 1 条 assistant。
+
 ## 已知未实现（面试时明说，别装）
 
 > 这几条是**主动识别出来但还没做的**。装作做了会被追问穿帮，  
@@ -835,7 +892,7 @@ flowchart LR
 | **回显截止日 + 反问澄清** | 只在"年份越界"时通过 selfcheck 事件冒一句"数据只到 X"，**月份级完全没覆盖**（问 9 月而数据只到 8 月 → 静默返回空） | 结果为空时**主动回显数据截止日 + 反问用户**，而不是只给一个空表 | 排期在 D4「提问五要素」，第 1 周让位给了评测闭环                      |
 | **地域校验是简版**      | 黑名单 + 省份白名单：「美国的转换效率」「北京市」能拦；「海南的发电量」「纽约的发电量」这种**不带省市后缀**的未知地名拦不住        | 生产上该用 NER + 实体链接，或按「提问五要素」缺槽位就反问    | 同上                                               |
 | **选表是领域词简版**    | `TABLE_KEYWORDS` 打分 + fact 表先验 + top_k=3——4 张表的规模上够用；**与 pgvector 无关**（全系统只有 metric_glossary 有向量列） | schema 上规模后 = schema linking 问题：表/列注释向量化用同样的 RAG 思路检索相关表 + 权限预过滤 | 有意为之：截断/总结/检索三策略里选检索，规模不匹配时过度设计 |
-| **Next.js 前端重写** | 现在是一个 `static/index.html`（约 300 行原生 JS）                                  | 流式渲染 / SQL 可折叠 / 产物区 / 错误态 / 断线续流   | 总纲原排 10/17-18 周末，**复核后周末不排重活 → 挪到 10/12-13 工作日** |
+| **Next.js 前端重写** | M1 已实现：`chatbi-ui-next`（React 19 + Next 16 + TS），SSE 流式 / 执行过程折叠 / 结果表 / 样式对齐旧版；服务端会话已落库；断线续传已接（P3） | 访客面板、更完整的错误态 | 面试时明说访客面板未搬 |
 | **引用溯源 UI**      | 检索到的口径定义没有来源展示，界面也不能点开原文                                                 | `ts_headline` 高亮 + 来源可点开            | 排期 D5-6（10/15-16）                                |
 
 **这一节的面试用法**：被问"你这个系统还有什么问题"时，主动抛出来。  

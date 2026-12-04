@@ -7,6 +7,7 @@ main.py —— FastAPI 服务，SSE 流式推送	全链路事件，并托管简�
 import json
 import os
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -15,12 +16,46 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import text2sql
+import sessions
+import runs
+from llm_gateway import default_gateway
+
+sessions.init_db()  # 会话表建在独立库，不影响业务库与评测链路
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
 app = FastAPI(title="ChatBI 智能问数 · 光伏电站场景")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+# ---------- P2 结构化日志 / 可观测 ----------
+# 每条 API 请求一行 JSON：request_id / 方法 / 路径 / 状态 / 耗时 / IP。
+# request_id 同时回到响应头和 request.state，出了错能把「哪次请求」串起来。
+@app.middleware("http")
+async def request_logging(request: Request, call_next):
+    if not request.url.path.startswith("/api/") and request.url.path != "/healthz":
+        return await call_next(request)  # 静态资源不记，免得刷屏
+    rid = uuid.uuid4().hex[:12]
+    request.state.request_id = rid
+    t0 = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({
+            "request_id": rid, "method": request.method, "path": request.url.path,
+            "status": 500, "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "ip": client_ip(request), "error": type(exc).__name__,
+        }, ensure_ascii=False), flush=True)
+        raise
+    response.headers["X-Request-Id"] = rid
+    print(json.dumps({
+        "request_id": rid, "method": request.method, "path": request.url.path,
+        "status": response.status_code,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        "ip": client_ip(request),
+    }, ensure_ascii=False), flush=True)
+    return response
 
 # 公网演示护栏：设置 CHATBI_ACCESS_CODE 后，问数接口必须带 X-Access-Code。
 # 防的不是黑客，是拿到链接的陌生人刷接口烧 LLM key（真金白银）。
@@ -75,6 +110,14 @@ def log_visitor(request: Request, event: str, question: str = "") -> None:
 
 class AskRequest(BaseModel):
     question: str
+    session_id: str = ""
+    run_id: str = ""      # P3：客户端生成；重连时用同一个 id 找回缓冲
+    after_seq: int = 0    # P3：重连补发起点（已收到的最大 seq）
+    resume: bool = False  # P3：True=重连续传（run 必须已存在）；False=新提问（run_id 作注册用）
+
+
+class SessionCreate(BaseModel):
+    title: str = "新对话"
 
 
 @app.get("/")
@@ -86,9 +129,16 @@ def index():
 def meta(request: Request):
     """给前端展示当前运行模式，方便一眼看出是 MOCK 还是真模型"""
     log_visitor(request, "open")
+    # 显示值直接问网关要真实队首槽位，不再靠环境变量猜（2026-12-04 修正）。
+    # 之前 pin 了网关但 text2sql 默认裸调 DeepSeek，meta 却显示智谱——就是猜出来的假象。
+    try:
+        slots = default_gateway().slots
+        model = slots[0].model if slots else "unknown"
+    except Exception:  # noqa: BLE001
+        model = os.getenv("OPENAI_MODEL", "deepseek-chat")
     return {
         "mode": "LLM" if text2sql.USE_LLM else "MOCK",
-        "model": os.getenv("OPENAI_MODEL", "deepseek-chat"),
+        "model": model,
         "max_retry": text2sql.MAX_RETRY,
         "row_limit": text2sql.ROW_LIMIT,
         "auth_required": bool(ACCESS_CODE),
@@ -136,35 +186,83 @@ def visitors(_ok: None = Depends(check_access)):
     }
 
 
+@app.get("/healthz")
+def healthz():
+    """保活探针：不带访问码，UptimeRobot 之类的监控直接用。"""
+    return {"status": "ok"}
+
+
+@app.get("/api/stats")
+def stats(_ok: None = Depends(check_access)):
+    """运行态观测：网关槽位统计 + 当前在跑的问数数量。"""
+    try:
+        gateway_stats = default_gateway().stats()
+    except Exception:  # noqa: BLE001
+        gateway_stats = {"error": "没有可用模型槽位"}
+    return {"gateway": gateway_stats, "running_runs": runs.active_count()}
+
+
+# ---------- 会话持久化（P1 · 2026-12-04） ----------
+# 与业务库解耦：sessions.py 自己管 SQLite/PG；所有接口同样过访问码护栏。
+@app.get("/api/sessions")
+def list_sessions(limit: int = 50, _ok: None = Depends(check_access)):
+    return {"sessions": sessions.list_sessions(limit)}
+
+
+@app.post("/api/sessions")
+def create_session(payload: SessionCreate, _ok: None = Depends(check_access)):
+    return sessions.create_session(payload.title)
+
+
+@app.get("/api/sessions/{session_id}")
+def get_session(session_id: str, _ok: None = Depends(check_access)):
+    detail = sessions.get_session(session_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return detail
+
+
+@app.delete("/api/sessions/{session_id}")
+def delete_session(session_id: str, _ok: None = Depends(check_access)):
+    if not sessions.delete_session(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return {"ok": True}
+
+
 @app.post("/api/ask")
 def ask_stream(req: AskRequest, request: Request, _ok: None = Depends(check_access)):
     """
     考点 8：为什么用 SSE？全链路 5-15 秒，分步推送让用户看到「AI 在思考」。
     事件分类（对齐 AG-UI 的思路）：生命周期(step) / 文本增量(text) / 结果快照(result) / 异常(error)。
+    P3：执行与连接解耦——问数在后台线程跑（runs.py），SSE 只负责按 seq 补发缓冲。
+    客户端断线后带 run_id + after_seq 重连，从断点续上，不重跑查询。
     """
-    log_visitor(request, "ask", req.question)
+    if req.resume:
+        run = runs.get_run(req.run_id.strip())
+        if run is None:
+            raise HTTPException(status_code=404, detail="运行不存在或已过期，请重新提问")
+    else:
+        log_visitor(request, "ask", req.question)
+        sid = (req.session_id or "").strip()
+        # 用户提问立刻落库：即使后台执行失败，这一问也不会丢。
+        if sid:
+            try:
+                sessions.append_message(sid, "user", req.question)
+            except Exception:  # noqa: BLE001
+                import traceback
+                traceback.print_exc()
+        run = runs.start_run(req.question, sid, req.run_id)
 
     def gen():
-        # MOCK 模式下事件是瞬间算完的，不加节奏的话四步会一闪而过，
-        # 看起来像"没流式"。真模型模式下这段 sleep 相对于模型延迟可以忽略。
-        pace = 0.05 if text2sql.USE_LLM else 0.45
-        first = True
-        # 兔底：生成器中途抛异常（LLM API 故障 / DB 层未捕获错误）时，
-        # 不兜底 = 连接静默断掉，前端只会看到"走到一半就没了"且无错误提示。
-        # 2026-11-18 手机端实锤：两次提问都停在生成 SQL 后无结果无报错，就是这类静默死亡。
-        try:
-            for ev in text2sql.ask_stream(req.question):
-                if not first:
-                    time.sleep(pace)
-                first = False
+        after = max(int(req.after_seq or 0), 0)
+        while True:
+            pending, status = run.snapshot_after(after)
+            for ev in pending:
+                after = ev["seq"]
                 yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
-        except Exception as e:  # noqa: BLE001
-            import traceback
-            traceback.print_exc()
-            yield "data: " + json.dumps(
-                {"event": "error", "step": 4, "title": "服务端内部错误",
-                 "text": type(e).__name__ + ": " + str(e)},
-                ensure_ascii=False) + "\n\n"
+            if status != "running" and not pending:
+                break
+            time.sleep(0.05)
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(

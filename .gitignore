@@ -26,3 +26,9 @@ _d6_*
 _d9_*
 
 _deploy_neon_ro_password.txt
+
+# local browser evidence / scratch (never commit)
+_chrome_tmp/
+_repro_sse*.py
+_shot_*.png
+
