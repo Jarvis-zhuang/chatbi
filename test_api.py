@@ -38,6 +38,15 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(self.client.get("/api/sessions").status_code, 401)
         self.assertEqual(self.client.get("/api/sessions", headers=HEADERS).status_code, 200)
 
+    def test_visitors_endpoint_shape(self):
+        r = self.client.get("/api/visitors", headers=HEADERS)
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        for key in ("total_hits", "unique_ips", "visitors", "recent"):
+            self.assertIn(key, data)
+        self.assertIsInstance(data["visitors"], list)
+        self.assertIsInstance(data["recent"], list)
+
     def test_meta_and_stats(self):
         meta = self.client.get("/api/meta", headers=HEADERS).json()
         self.assertIn(meta["mode"], ("MOCK", "LLM"))
