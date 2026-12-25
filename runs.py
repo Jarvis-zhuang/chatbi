@@ -28,7 +28,7 @@ _MAX_RUNS = 100           # 进程内存上限，防泄漏
 
 
 class RunBuffer:
-    """一次问数执行的事件缓冲。seq 从 0 开始，单调递增。"""
+    """一次问数执行的事件缓冲。seq 从 1 开始，单调递增；after_seq=0 表示从头补发。"""
 
     def __init__(self, run_id: str, session_id: str, question: str):
         self.run_id = run_id
@@ -42,7 +42,9 @@ class RunBuffer:
     def append(self, ev: Dict[str, Any]) -> int:
         with self._lock:
             item = dict(ev)
-            item["seq"] = len(self.events)
+            # seq 必须从 1 开始：snapshot_after(after_seq=0) 用 seq > after_seq 过滤，
+            # 从 0 起会让第一条事件（如能力清单直答的唯一 glossary）永远发不出去。
+            item["seq"] = len(self.events) + 1
             self.events.append(item)
             return item["seq"]
 

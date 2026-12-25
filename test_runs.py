@@ -35,10 +35,11 @@ class TestRuns(unittest.TestCase):
         run = runs.start_run("各省份装机容量排名", s["id"])
         self.assertEqual(self._wait_done(run), "done")
 
-        events, status = run.snapshot_after(-1)
+        # HTTP /api/ask 默认 after_seq=0，必须能拿到第一条事件
+        events, status = run.snapshot_after(0)
         seqs = [e["seq"] for e in events]
         self.assertTrue(seqs)
-        self.assertEqual(seqs, list(range(len(seqs))))  # seq 从 0 单调递增
+        self.assertEqual(seqs, list(range(1, len(seqs) + 1)))  # seq 从 1 单调递增
 
         # 断线重连语义：after_seq=最后一条之前 → 只补发尾巴
         tail, _ = run.snapshot_after(seqs[-2])
