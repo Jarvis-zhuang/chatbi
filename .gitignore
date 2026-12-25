@@ -5,6 +5,7 @@ __pycache__/
 data/*.db
 data/*.sqlite3
 data/*.jsonl
+data/badcase_eval.json
 _out.txt
 
 # built test pages (regenerated from static/index.html by _tmp_* scripts)
@@ -24,6 +25,8 @@ _gw_*
 # day-script experiment runners (local only)
 _d6_*
 _d9_*
+_deploy_neon.py
+_sync_visitors.py
 
 _deploy_neon_ro_password.txt
 
