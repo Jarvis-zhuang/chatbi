@@ -5,6 +5,7 @@ __pycache__/
 data/*.db
 data/*.sqlite3
 data/*.jsonl
+data/*.json
 data/badcase_eval.json
 _out.txt
 

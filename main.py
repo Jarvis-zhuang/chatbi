@@ -18,9 +18,11 @@ from pydantic import BaseModel
 import text2sql
 import sessions
 import runs
+import feedback
 from llm_gateway import default_gateway
 
 sessions.init_db()  # 会话表建在独立库，不影响业务库与评测链路
+feedback.init_db()  # 回流表与会话同库；IF NOT EXISTS 幂等，重启无副作用
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -63,6 +65,26 @@ async def request_logging(request: Request, call_next):
 ACCESS_CODE = os.environ.get("CHATBI_ACCESS_CODE", "").strip()
 
 
+def _read_env_file(key: str) -> str:
+    """Read a single key from .env when not present in process env (startup-mode agnostic)."""
+    if key in os.environ:
+        return os.environ[key].strip()
+    try:
+        with open(os.path.join(BASE_DIR, ".env"), encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith(key + "="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+# 本人设备精确标识：只有带匹配 X-Owner-Token 的请求才标记为 owner=self。
+# 不用 IP 段 + 浏览器版本猜，避免误伤恰好同运营商/同浏览器版本的真实访客。
+OWNER_TOKEN = _read_env_file("CHATBI_OWNER_TOKEN")
+
+
 def check_access(x_access_code: str = Header(default="")):
     if not ACCESS_CODE:
         return
@@ -101,6 +123,8 @@ def log_visitor(request: Request, event: str, question: str = "") -> None:
             "event": event,
             "q": (question or "")[:120],
         }
+        if OWNER_TOKEN and request.headers.get("x-owner-token", "") == OWNER_TOKEN:
+            rec["owner"] = "self"
         os.makedirs(os.path.dirname(VISITOR_LOG), exist_ok=True)
         with open(VISITOR_LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -118,6 +142,15 @@ class AskRequest(BaseModel):
 
 class SessionCreate(BaseModel):
     title: str = "新对话"
+
+
+class FeedbackCreate(BaseModel):
+    message_id: str          # 被标注的 assistant 消息 id
+    verdict: str             # good | bad
+    reason: str = ""         # 人工归因（可覆盖规则建议）
+    note: str = ""
+    expected_sql: str = ""   # 用户/运营给出的正确 SQL（晋升 golden 用）
+    expected_metric: str = ""  # 本该命中的口径名（区分"没召回" vs "召回了但用错"）
 
 
 @app.get("/")
@@ -145,44 +178,93 @@ def meta(request: Request):
     }
 
 
+VISITOR_HISTORY_LOG = os.path.join(BASE_DIR, "data", "visitors_local.jsonl")
+IP_GEO_FILE = os.path.join(BASE_DIR, "data", "ip_geo.json")
+OWNER_IPS_FILE = os.path.join(BASE_DIR, "data", "owner_ips.json")
+
+
 @app.get("/api/visitors")
-def visitors(_ok: None = Depends(check_access)):
-    """访客统计：按 IP 聚合（次数/首末/UA/最近提问）+ 逐条访问明细。护栏与 /api/ask 一致。"""
+def visitors(source: str = "local", _ok: None = Depends(check_access)):
+    """访客统计：按 IP 聚合（次数/首末/UA/最近提问）+ 逐条访问明细。护栏与 /api/ask 一致。
+
+    source:
+      local   = 默认，仅本机 data/visitors.jsonl（保持原有行为）
+      history = 仅线上同步快照 data/visitors_local.jsonl
+      all     = 两份合并，按五元组去重
+    """
+    files = []
+    if source in ("local", "all"):
+        files.append(VISITOR_LOG)
+    if source in ("history", "all"):
+        files.append(VISITOR_HISTORY_LOG)
     agg: dict = {}
     recents: list = []
-    try:
-        with open(VISITOR_LOG, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                recents.append(rec)
-                ip = rec.get("ip") or "unknown"
-                v = agg.setdefault(ip, {"ip": ip, "hits": 0, "first": rec.get("ts", ""),
-                                        "last": rec.get("ts", ""), "uas": [], "questions": []})
-                v["hits"] += 1
-                v["last"] = rec.get("ts", "") or v["last"]
-                ua = rec.get("ua") or ""
-                if ua and ua not in v["uas"]:
-                    v["uas"].append(ua)
-                if rec.get("event") == "ask" and rec.get("q"):
-                    v["questions"].append(rec["q"])
-    except FileNotFoundError:
-        pass
+    seen: set = set()
+    for path in files:
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    key = (rec.get("ts", ""), rec.get("ip", ""), rec.get("ua", ""),
+                           rec.get("event", ""), rec.get("q", ""))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    recents.append(rec)
+                    ip = rec.get("ip") or "unknown"
+                    v = agg.setdefault(ip, {"ip": ip, "hits": 0, "first": rec.get("ts", ""),
+                                            "last": rec.get("ts", ""), "uas": [], "questions": []})
+                    v["hits"] += 1
+                    v["last"] = rec.get("ts", "") or v["last"]
+                    ua = rec.get("ua") or ""
+                    if ua and ua not in v["uas"]:
+                        v["uas"].append(ua)
+                    if rec.get("event") == "ask" and rec.get("q"):
+                        v["questions"].append(rec["q"])
+        except FileNotFoundError:
+            pass
     lst = sorted(agg.values(), key=lambda v: v["last"], reverse=True)
     for v in lst:
         v["uas"] = v["uas"][:3]
         v["questions"] = v["questions"][-10:]
     recents.reverse()  # 最新在前
+    # 最后同步时间：取所选数据源里最新的文件修改时间（UTC+8），供私有报表判断同步是否滞后
+    sync_times = []
+    for path in files:
+        try:
+            sync_times.append(os.path.getmtime(path))
+        except OSError:
+            pass
+    tz8 = timezone(timedelta(hours=8))
+    last_sync = (datetime.fromtimestamp(max(sync_times), tz8).isoformat(timespec="seconds")
+                 if sync_times else None)
+    try:
+        with open(IP_GEO_FILE, encoding="utf-8") as f:
+            geo = json.load(f)
+        if not isinstance(geo, dict):
+            geo = {}
+    except (OSError, ValueError):
+        geo = {}
+    try:
+        with open(OWNER_IPS_FILE, encoding="utf-8") as f:
+            owner_cfg = json.load(f)
+        owner_ips = owner_cfg.get("ips", []) if isinstance(owner_cfg, dict) else []
+    except (OSError, ValueError):
+        owner_ips = []
     return {
         "total_hits": sum(v["hits"] for v in lst),
         "unique_ips": len(lst),
         "visitors": lst,
         "recent": recents[:200],
+        "last_sync": last_sync,
+        "geo": geo,
+        "owner_ips": owner_ips,
     }
 
 
@@ -276,3 +358,53 @@ def ask_stream(req: AskRequest, request: Request, _ok: None = Depends(check_acce
 def ask_sync(req: AskRequest, _ok: None = Depends(check_access)):
     """非流式接口，给 eval.py 和自动化评测用"""
     return text2sql.ask(req.question)
+
+
+# ---------- bad case 回流（2026-12-11） ----------
+# 设计边界：只采集与归因，不碰检索策略、不实时改阈值。
+# 轨迹从已落库的 assistant 消息事件里读，点踩不影响正在跑的问数。
+@app.post("/api/feedback")
+def create_feedback(req: FeedbackCreate, _ok: None = Depends(check_access)):
+    try:
+        return feedback.record_feedback(
+            req.message_id, req.verdict, reason=req.reason, note=req.note,
+            expected_sql=req.expected_sql, expected_metric=req.expected_metric)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/feedback")
+def list_feedback(status: str = "", limit: int = 50,
+                  _ok: None = Depends(check_access)):
+    return {"items": feedback.list_feedback(status, limit), "stats": feedback.stats()}
+
+
+@app.get("/api/feedback/trace/{message_id}")
+def feedback_trace(message_id: str, _ok: None = Depends(check_access)):
+    trace = feedback.trace_for_message(message_id)
+    if trace is None:
+        raise HTTPException(status_code=404, detail="消息不存在")
+    return trace
+
+
+@app.post("/api/feedback/{feedback_id}/promote")
+def promote_feedback(feedback_id: str, _ok: None = Depends(check_access)):
+    """人工确认后晋升为候选 golden。三道闸不合格返回 400，不静默吞掉。"""
+    try:
+        return feedback.promote(feedback_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/feedback/{feedback_id}/dismiss")
+def dismiss_feedback(feedback_id: str, _ok: None = Depends(check_access)):
+    try:
+        return feedback.dismiss(feedback_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.get("/api/feedback/export")
+def export_feedback(_ok: None = Depends(check_access)):
+    """导出候选集到 data/（不污染仓库根），供 eval.py --set data/badcase_eval.json 回归。"""
+    return feedback.export_eval_set(os.path.join("data", "badcase_eval.json"))

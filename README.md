@@ -744,7 +744,28 @@ flowchart LR
 4. **`mcp` SDK 锁 1.x**：2.x 改了 API（FastMCP→MCPServer），生态与文档大多对齐 1.x——requirements 写 `mcp>=1,<2`。
 5. **云端不装 mcp**：与 langgraph 同级隔离，实验代码不进生产依赖。
 
+## Bad case 回流闭环（2026-12-11）
+
+**解决的问题**：问数上线后"答错"没有沉淀路径。之前用户点错就错了，下次改 prompt/阈值没有证据可依。
+
+**做了什么**（`feedback.py` + 5 个接口）：
+1. 用户点踩 → `POST /api/feedback`（带 message_id / verdict / expected_sql / expected_metric）
+2. 从 `chat_message.events_json` 提取**当时的检索现场**（选了哪些表、命中哪些口径、最终 SQL、自检与报错），不重新检索——事后重跑数据可能已变，对不上账
+3. 规则化给出归因建议：`metric_recall` / `table_recall` / `guard_refuse` / `execution_error` / `generation_failure` / `sql_logic` / `selfcheck_suspect` / `other`。人工可覆盖，规则可解释可回归，不用 LLM 概率归因
+4. 人工确认后 `POST /api/feedback/{id}/promote` 晋升候选 golden：三道闸——安全校验通过、SQL 非空结果、不重复晋升，直接借用 `check_gold.py` 的"尺子先校准"原则
+5. `GET /api/feedback/export` 导出到 `data/badcase_eval.json`，跑 `python eval.py --set data/badcase_eval.json` 离线回归
+
+**明确不做的事**（面试追问时讲清边界，别讲成"我做了全链路自动优化"）：
+- **不实时改阈值**。回流的是数据和评测集，不是线上策略。阈值改动走离线校准（`_d6_threshold_calibration.py`）+ golden set 回归 + 灰度，不在请求链路上热更新
+- **不自动合入正式评测集**。候选 golden 必须人工逐条验收；`eval_set.json` 与锁定的 `eval_heldout.json` 工具都不碰
+- **选表不上 embedding**。只有 4 张业务表，关键词覆盖足够，上向量是过度工程，还破坏"选表可解释"这个护栏
+- **口径检索不加 rerank**。26 条口径 + 双路 RRF 融合后取 3 条，候选池太小，rerank 没有排序空间；真有问题是同义词/定义缺失，归 `metric_recall` 走补数据，不是 rerank 能救的
+
+**验证**：15 个专用单测（轨迹解析 / 8 类归因 / 晋升三闸 / 导出格式）+ 全量 27/27；单测用 `setUpModule` patch 路径到临时库，与 import 顺序无关（踩过 discover 时 `test_api` 先 import main 导致写脏真实库的坑，已修）。
+
 ## 目录结构
+
+> 源码按职责平铺（路由 / 核心链路 / 数据访问 / 会话回流 / 评测），单服务规模下不拆多层包；`_eval_*` / `_tmp_*` / `_d6_*` / `_gw_*` / `_shot_*` 等实验与评测产物仅留本地，由 `.gitignore` 挡住不入库。
 
 | 文件                          | 作用                                                                    |
 | --------------------------- | --------------------------------------------------------------------- |
@@ -754,7 +775,9 @@ flowchart LR
 | `mcp_server.py`             | D10：MCP server（FastMCP stdio），三工具按协议暴露（默认关，与主线物理隔离）                   |
 | `mcp_client.py`             | D10：MCP client 同步封装（短命会话），`AGENT_MCP=1` 时被 agent_graph 引用              |
 | `test_mcp.py`               | D10：MCP 冒烟 8 断言（协议/类型契约/安全不旁路/两模式等价）                                  |
-| `main.py`                   | FastAPI：SSE 接口 `/api/ask` + 同步接口 `/api/ask_sync` + 托管前端               |
+| `feedback.py`               | D11：bad case 回流——采集/轨迹归因/晋升候选 golden（不碰检索主链路）                    |
+| `test_feedback.py`          | D11：回流单测 15 例（临时库隔离，不污染真实 sessions.db）                            |
+| `main.py`                   | FastAPI：SSE 接口 `/api/ask` + 同步接口 `/api/ask_sync` + 反馈 5 接口 + 托管前端       |
 | `db.py`                     | 只读连接（SQLite `mode=ro`；D2 换 Postgres 时只动这个文件）                          |
 | `seed_data.py`              | 合成数据生成器 + 业务口径表 26 条                                                  |
 | `seed_data_pg.py`           | PG 版灌库（管理账号，SQLite 版原样保留）                                        |
