@@ -22,7 +22,7 @@
 > **D5 代价实录**：加 5 条防注入规则后严格中位 28→27（形状敏感题 #17/#18 开始多给列），
 > 宽松口径（数值）不变——安全规则的代价是形状注意力被稀释，修法已登记（契约反例，见 D5 节）。
 
-🔗 **在线演示**：<https://chatbi-opy6.onrender.com>（免费实例冷启动约 1 分钟，点开先输访问码） ｜ 📦 源码：`github.com/Jarvis-zhuang/chatbi`
+🔗 **在线演示**：<https://chatbi-opy6.onrender.com>（免费实例冷启动约 1 分钟） ｜ 📦 源码：`github.com/Jarvis-zhuang/chatbi`
 
 ## 架构：全链路 7 步
 
@@ -222,7 +222,7 @@ cd D:\code\ai\chatbi
 **部署版依赖**：`requirements-deploy.txt`（5 个包）刻意与本地 `requirements.txt` 不同——剔除 `sentence-transformers`（本地方案残留，主链路零引用，embedding 走智谱 API）、`numpy` 与 `pgvector` python 包（向量链路全程用 pgvector 文本字面量 `'[0.1,...]'` 直插 SQL，不经 `register_vector`）。依赖瘦身也是面试点：云端构建快、内存省。
 **D8（11/11）起本地 `requirements.txt` 多了 `langgraph`，部署版仍不装**：可选 Agent 模式（`agent_graph.py`）与 `main.py` / `text2sql.py` 物理隔离、默认关闭，云端零引用；不为一个实验模式付构建时间和内存。
 
-**访问码护栏**：环境变量 `CHATBI_ACCESS_CODE` 设置后，`/api/ask` 与 `/api/ask_sync` 必须带 `X-Access-Code` 头（401 拦截），`/api/meta` 永远放行（前端要先知道要不要输码）。防的是拿到链接的陌生人刷接口烧 LLM key。不设置则护栏不启用，本地开发零影响。前端输码后存 localStorage，401 自动重新弹码。
+**访问码护栏（已下线，2026-12-31）**：早期版本支持 `CHATBI_ACCESS_CODE` 环境变量 + `X-Access-Code` 头 401 拦截，防止拿到链接的陌生人刷接口烧 LLM key。现按需求整体移除（后端 `check_access`、前端弹码层、meta 的 `auth_required` 字段均已删），所有接口公网直接可访问；Render 上遗留的该环境变量不再被读取，可顺手删掉。
 
 手动步骤（账号注册只能本人做）：
 
@@ -242,8 +242,8 @@ cd D:\code\ai\chatbi
 3. **Render 建 Web Service**（render.com）：连 GitHub 仓库 → Runtime 选 Python
    - Build: `pip install -r requirements-deploy.txt`
    - Start: `uvicorn main:app --host 0.0.0.0 --port $PORT`
-   - 环境变量：`CHATBI_PG_DSN`（`_deploy_neon.py` 跑完末尾会打印现成的，直接抄）、`USE_PG=1`、`DEEPSEEK_API_KEY`、`ZHIPU_API_KEY`、`CHATBI_ACCESS_CODE`
-4. **验收**：手机开 Render 分配的 `https://xxx.onrender.com` → 输访问码 → 问「各省份装机容量排名」
+   - 环境变量：`CHATBI_PG_DSN`（`_deploy_neon.py` 跑完末尾会打印现成的，直接抄）、`USE_PG=1`、`DEEPSEEK_API_KEY`、`ZHIPU_API_KEY`
+4. **验收**：手机开 Render 分配的 `https://xxx.onrender.com` → 问「各省份装机容量排名」
 
 已知代价：免费实例 15 分钟无访问休眠，冷启动约 50 秒（面试演示前先戳一下唤醒）；Neon 免费 compute 同样会自动 suspend，首查慢几秒属正常。
 
@@ -892,7 +892,7 @@ flowchart LR
 
 - 目的：旧版多会话只存浏览器 `localStorage`，换设备/清缓存就没了。现在服务端是唯一事实源。
 - 存储：`sessions.py` 独立管理，默认本地 SQLite `data/sessions.db`；配置 `CHATBI_SESSION_DSN` 时切 Postgres（写账号，与 `chatbi_ro` 只读账号物理隔离）。业务库/评测链路零改动。
-- 接口（都过访问码护栏）：`GET/POST /api/sessions`、`GET/DELETE /api/sessions/{id}`；`/api/ask` 带 `session_id` 后把 user/assistant 两条消息与完整事件轨迹落库，`/api/ask_sync`（评测用）不碰会话表。
+- 接口：`GET/POST /api/sessions`、`GET/DELETE /api/sessions/{id}`；`/api/ask` 带 `session_id` 后把 user/assistant 两条消息与完整事件轨迹落库，`/api/ask_sync`（评测用）不碰会话表。
 - 断流保护：用户提问在请求进来时立刻落库；助手事件在流结束**或客户端中途刷新**（生成器 finally）落库。实测中途刷新后提问仍在。
 - 前端：`chatbi-ui-next` 会话列表来自 `/api/sessions`，刷新自动恢复最近会话；新会话/删除会话走 REST。
 - 验收：`python test_sessions.py` 2/2；`test_agent_graph.py` 10/10、`test_llm_gateway.py` 23/23、`test_mcp.py` 8/8 无回归。

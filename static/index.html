@@ -250,7 +250,7 @@
   @keyframes rot { to { transform: rotate(360deg); } }
   .side-empty { color: var(--muted-2); font-size: 12.5px; text-align: center; padding: 24px 12px; }
 
-  /* ---------- 访问码 ---------- */
+  /* ---------- 覆盖层（访客记录面板复用） ---------- */
   .gate-overlay { position: fixed; inset: 0; background: rgba(15,23,42,.45); z-index: 50;
                   display: none; align-items: center; justify-content: center; }
   .gate-overlay.show { display: flex; }
@@ -386,18 +386,6 @@
   </aside>
 </div>
 
-<div class="gate-overlay" id="gate">
-  <div class="gate-card">
-    <h3>🔒 需要访问码</h3>
-    <p>该实例开启了公网访问护栏，输入访问码后开始提问。</p>
-    <div class="row">
-      <input id="code" type="password" placeholder="访问码" />
-      <button id="saveCode">进入</button>
-    </div>
-    <div class="msg" id="codeMsg"></div>
-  </div>
-</div>
-
 <div class="gate-overlay" id="vpanel">
   <div class="gate-card wide">
     <h3>🌐 访客记录</h3>
@@ -437,7 +425,6 @@ var $welcome = $('welcome'), $sideList = $('sideList');
 var state = { convos: [], activeId: null };  // 多会话：{id, title, createdAt, updatedAt, qas:[{id,q,ts,status,events,elapsedMs}]}
 var runningId = null;
 var abortCtl = null;
-var ACCESS = localStorage.getItem('chatbi_access_code') || '';
 
 /* ---------- 工具 ---------- */
 function esc(s) {
@@ -578,23 +565,7 @@ function activeConvo() {
   return c;
 }
 
-/* ---------- meta / 访问码 ---------- */
-function authHeaders() { return ACCESS ? { 'X-Access-Code': ACCESS } : {}; }
-function showGate(msg) {
-  $('gate').classList.add('show');
-  if (msg) $('codeMsg').textContent = msg;
-  if (ACCESS) $('code').value = ACCESS;
-}
-$('saveCode').onclick = function () {
-  var v = $('code').value.trim();
-  if (!v) return;
-  ACCESS = v;
-  localStorage.setItem('chatbi_access_code', v);
-  $('codeMsg').textContent = '';
-  $('gate').classList.remove('show');
-};
-$('code').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('saveCode').click(); });
-
+/* ---------- meta ---------- */
 fetch('/api/meta').then(function (r) { return r.json(); }).then(function (m) {
   var b = $('mode');
   if (m.mode === 'MOCK') {
@@ -605,7 +576,6 @@ fetch('/api/meta').then(function (r) { return r.json(); }).then(function (m) {
     b.className = 'badge llm';
   }
   $('runHint').textContent = '行数上限 ' + m.row_limit + ' · SQL 自修正 ' + m.max_retry + ' 次';
-  if (m.auth_required && !ACCESS) showGate();
 }).catch(function () {});
 
 /* ---------- 欢迎页示例 ---------- */
@@ -1230,18 +1200,10 @@ async function ask(question) {
   try {
     var res = await fetch('/api/ask', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ question: question }),
       signal: abortCtl.signal
     });
-    if (res.status === 401) {
-      ACCESS = '';
-      localStorage.removeItem('chatbi_access_code');
-      showGate('访问码不对，请重新输入');
-      qa.status = 'stopped';
-      api.addNote('err', '已停止', '需要访问码，请重新输入后再提问');
-      return;
-    }
     if (!res.ok || !res.body) {
       var errText = await res.text().catch(function () { return ''; });
       throw new Error('HTTP ' + res.status + (errText ? '：' + errText.slice(0, 200) : ''));
@@ -1334,15 +1296,13 @@ $('visitorBtn').onclick = function () {
   });
   $('vSummary').textContent = '加载中…';
   $('vList').innerHTML = '';
-  fetch('/api/visitors', { headers: authHeaders() }).then(function (r) {
+  fetch('/api/visitors').then(function (r) {
     if (r.status === 404) throw new Error('NO_API');
-    if (r.status === 401) { showGate('访问码不对，请重新输入'); throw new Error('401'); }
     return r.json();
   }).then(function (d) {
     vdata = d;
     renderVisitorPanel();
-  }).catch(function (e) {
-    if (String(e && e.message) === '401') return;
+  }).catch(function () {
     $('vSummary').textContent = '访客接口不可用';
     $('vList').innerHTML = '<div class="side-empty" style="padding:32px 12px">后端没有 /api/visitors 路由（旧进程）<br>重启后端服务后重试</div>';
   });

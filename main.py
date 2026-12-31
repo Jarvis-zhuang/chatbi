@@ -10,7 +10,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -59,12 +59,6 @@ async def request_logging(request: Request, call_next):
     }, ensure_ascii=False), flush=True)
     return response
 
-# 公网演示护栏：设置 CHATBI_ACCESS_CODE 后，问数接口必须带 X-Access-Code。
-# 防的不是黑客，是拿到链接的陌生人刷接口烧 LLM key（真金白银）。
-# 未设置时护栏不启用 → 本地开发零影响；meta 接口永远放行（前端要先知道要不要输码）。
-ACCESS_CODE = os.environ.get("CHATBI_ACCESS_CODE", "").strip()
-
-
 def _read_env_file(key: str) -> str:
     """Read a single key from .env when not present in process env (startup-mode agnostic)."""
     if key in os.environ:
@@ -83,13 +77,6 @@ def _read_env_file(key: str) -> str:
 # 本人设备精确标识：只有带匹配 X-Owner-Token 的请求才标记为 owner=self。
 # 不用 IP 段 + 浏览器版本猜，避免误伤恰好同运营商/同浏览器版本的真实访客。
 OWNER_TOKEN = _read_env_file("CHATBI_OWNER_TOKEN")
-
-
-def check_access(x_access_code: str = Header(default="")):
-    if not ACCESS_CODE:
-        return
-    if x_access_code != ACCESS_CODE:
-        raise HTTPException(status_code=401, detail="访问码不对")
 
 
 # ---------- 访客记录（2026-11-12） ----------
@@ -174,7 +161,6 @@ def meta(request: Request):
         "model": model,
         "max_retry": text2sql.MAX_RETRY,
         "row_limit": text2sql.ROW_LIMIT,
-        "auth_required": bool(ACCESS_CODE),
     }
 
 
@@ -184,8 +170,8 @@ OWNER_IPS_FILE = os.path.join(BASE_DIR, "data", "owner_ips.json")
 
 
 @app.get("/api/visitors")
-def visitors(source: str = "local", _ok: None = Depends(check_access)):
-    """访客统计：按 IP 聚合（次数/首末/UA/最近提问）+ 逐条访问明细。护栏与 /api/ask 一致。
+def visitors(source: str = "local"):
+    """访客统计：按 IP 聚合（次数/首末/UA/最近提问）+ 逐条访问明细。
 
     source:
       local   = 默认，仅本机 data/visitors.jsonl（保持原有行为）
@@ -270,12 +256,12 @@ def visitors(source: str = "local", _ok: None = Depends(check_access)):
 
 @app.get("/healthz")
 def healthz():
-    """保活探针：不带访问码，UptimeRobot 之类的监控直接用。"""
+    """保活探针：UptimeRobot 之类的监控直接用。"""
     return {"status": "ok"}
 
 
 @app.get("/api/stats")
-def stats(_ok: None = Depends(check_access)):
+def stats():
     """运行态观测：网关槽位统计 + 当前在跑的问数数量。"""
     try:
         gateway_stats = default_gateway().stats()
@@ -285,19 +271,19 @@ def stats(_ok: None = Depends(check_access)):
 
 
 # ---------- 会话持久化（P1 · 2026-12-04） ----------
-# 与业务库解耦：sessions.py 自己管 SQLite/PG；所有接口同样过访问码护栏。
+# 与业务库解耦：sessions.py 自己管 SQLite/PG。
 @app.get("/api/sessions")
-def list_sessions(limit: int = 50, _ok: None = Depends(check_access)):
+def list_sessions(limit: int = 50):
     return {"sessions": sessions.list_sessions(limit)}
 
 
 @app.post("/api/sessions")
-def create_session(payload: SessionCreate, _ok: None = Depends(check_access)):
+def create_session(payload: SessionCreate):
     return sessions.create_session(payload.title)
 
 
 @app.get("/api/sessions/{session_id}")
-def get_session(session_id: str, _ok: None = Depends(check_access)):
+def get_session(session_id: str):
     detail = sessions.get_session(session_id)
     if detail is None:
         raise HTTPException(status_code=404, detail="会话不存在")
@@ -305,14 +291,14 @@ def get_session(session_id: str, _ok: None = Depends(check_access)):
 
 
 @app.delete("/api/sessions/{session_id}")
-def delete_session(session_id: str, _ok: None = Depends(check_access)):
+def delete_session(session_id: str):
     if not sessions.delete_session(session_id):
         raise HTTPException(status_code=404, detail="会话不存在")
     return {"ok": True}
 
 
 @app.post("/api/ask")
-def ask_stream(req: AskRequest, request: Request, _ok: None = Depends(check_access)):
+def ask_stream(req: AskRequest, request: Request):
     """
     考点 8：为什么用 SSE？全链路 5-15 秒，分步推送让用户看到「AI 在思考」。
     事件分类（对齐 AG-UI 的思路）：生命周期(step) / 文本增量(text) / 结果快照(result) / 异常(error)。
@@ -355,7 +341,7 @@ def ask_stream(req: AskRequest, request: Request, _ok: None = Depends(check_acce
 
 
 @app.post("/api/ask_sync")
-def ask_sync(req: AskRequest, _ok: None = Depends(check_access)):
+def ask_sync(req: AskRequest):
     """非流式接口，给 eval.py 和自动化评测用"""
     return text2sql.ask(req.question)
 
@@ -364,7 +350,7 @@ def ask_sync(req: AskRequest, _ok: None = Depends(check_access)):
 # 设计边界：只采集与归因，不碰检索策略、不实时改阈值。
 # 轨迹从已落库的 assistant 消息事件里读，点踩不影响正在跑的问数。
 @app.post("/api/feedback")
-def create_feedback(req: FeedbackCreate, _ok: None = Depends(check_access)):
+def create_feedback(req: FeedbackCreate):
     try:
         return feedback.record_feedback(
             req.message_id, req.verdict, reason=req.reason, note=req.note,
@@ -374,13 +360,12 @@ def create_feedback(req: FeedbackCreate, _ok: None = Depends(check_access)):
 
 
 @app.get("/api/feedback")
-def list_feedback(status: str = "", limit: int = 50,
-                  _ok: None = Depends(check_access)):
+def list_feedback(status: str = "", limit: int = 50):
     return {"items": feedback.list_feedback(status, limit), "stats": feedback.stats()}
 
 
 @app.get("/api/feedback/trace/{message_id}")
-def feedback_trace(message_id: str, _ok: None = Depends(check_access)):
+def feedback_trace(message_id: str):
     trace = feedback.trace_for_message(message_id)
     if trace is None:
         raise HTTPException(status_code=404, detail="消息不存在")
@@ -388,7 +373,7 @@ def feedback_trace(message_id: str, _ok: None = Depends(check_access)):
 
 
 @app.post("/api/feedback/{feedback_id}/promote")
-def promote_feedback(feedback_id: str, _ok: None = Depends(check_access)):
+def promote_feedback(feedback_id: str):
     """人工确认后晋升为候选 golden。三道闸不合格返回 400，不静默吞掉。"""
     try:
         return feedback.promote(feedback_id)
@@ -397,7 +382,7 @@ def promote_feedback(feedback_id: str, _ok: None = Depends(check_access)):
 
 
 @app.post("/api/feedback/{feedback_id}/dismiss")
-def dismiss_feedback(feedback_id: str, _ok: None = Depends(check_access)):
+def dismiss_feedback(feedback_id: str):
     try:
         return feedback.dismiss(feedback_id)
     except ValueError as e:
@@ -405,6 +390,6 @@ def dismiss_feedback(feedback_id: str, _ok: None = Depends(check_access)):
 
 
 @app.get("/api/feedback/export")
-def export_feedback(_ok: None = Depends(check_access)):
+def export_feedback():
     """导出候选集到 data/（不污染仓库根），供 eval.py --set data/badcase_eval.json 回归。"""
     return feedback.export_eval_set(os.path.join("data", "badcase_eval.json"))
